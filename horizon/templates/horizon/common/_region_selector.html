@@ -7,9 +7,7 @@
    {% for region in regions.available %}
      {% if region.name != regions.current.name %}
        <li>
-         <!-- <a class="ajax-modal" href="{% url 'login' %}?region={{ region.endpoint|urlencode }}&is_modal"> -->
-          <a href="#" onclick="gio_login('{{ forloop.counter0 }}')">{{ region.name }}</a>
-         </a>
+         <a class="ajax-modal" href="{% url 'switch_keystone_region' forloop.counter0 %}?region={{ forloop.counter0 }}&is_modal">{{ region.name }}</a>
        </li>
      {% endif %}
    {% endfor %}
