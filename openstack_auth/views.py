@@ -156,6 +156,7 @@ def login(request):
     else:
         template_name = 'auth/login.html'
 
+    previous_user = request.user
     try:
         res = django_auth_views.LoginView.as_view(
             template_name=template_name,
@@ -183,8 +184,9 @@ def login(request):
                                   request.POST.get('domain', ''))
 
     # Set the session data here because django's session key rotation
-    # will erase it if we set it earlier.
-    if request.user.is_authenticated:
+    # will erase it if we set it earlier. Skip it if nobody logged in just now,
+    # e.g. an authenticated user opened the login modal to change region.
+    if request.user is not previous_user and request.user.is_authenticated:
         auth_user.set_session_from_user(request, request.user)
         regions = dict(forms.get_region_choices())
         region = request.user.endpoint
@@ -192,6 +194,21 @@ def login(request):
         region_name = regions.get(login_region)
         request.session['region_endpoint'] = region
         request.session['region_name'] = region_name
+        # Get the tokens of the other regions while we have the password, so
+        # that it is not needed again to change region. Cookie backed sessions
+        # are readable by the browser, so never put the tokens there.
+        if (login_region in regions and
+                not utils.using_cookie_backed_sessions()):
+            login_url = forms.get_region_endpoint(login_region)
+            region_tokens = utils.get_region_tokens(
+                [url for url, __ in settings.AVAILABLE_REGIONS
+                 if url != login_url],
+                request.POST.get('username', '').strip(),
+                request.POST.get('password'),
+                request.user.user_domain_name,
+                original_ip=utils.get_client_ip(request))
+            region_tokens[login_url] = request.user.unscoped_token
+            request.session['region_tokens'] = region_tokens
         # Check for a services_region cookie. Fall back to the login_region.
         services_region = request.COOKIES.get('services_region', region_name)
         if services_region in request.user.available_services_regions:
@@ -346,6 +363,53 @@ def switch_region(request, region_name,
     response = shortcuts.redirect(redirect_to)
     utils.set_response_cookie(response, 'services_region',
                               request.session['services_region'])
+    return response
+
+
+@login_required
+@never_cache
+def switch_keystone_region(request, region_id):
+    """Switches the user to another entry of AVAILABLE_REGIONS.
+
+    Uses the token which that region issued at login or, without one, the
+    current token. If Keystone does not accept it, the login form is shown.
+    """
+    region_name = dict(forms.get_region_choices()).get(region_id)
+    if region_name is None:
+        raise django_http.Http404()
+    auth_url = forms.get_region_endpoint(region_id)
+    region_tokens = request.session.get('region_tokens', {})
+    try:
+        user = auth.authenticate(
+            request, auth_url=auth_url,
+            token=region_tokens.get(auth_url, request.user.unscoped_token),
+            user_domain_name=request.user.user_domain_name)
+    except exceptions.KeystoneNoProjectsException:
+        messages.error(request, _('You do not have a project in region '
+                                  '"%s".') % region_name)
+        user = None
+    except (exceptions.KeystoneAuthException,
+            keystone_exceptions.ClientException) as exc:
+        LOG.info('Token for user "%s" was not accepted by region %s, asking '
+                 'for credentials: %s',
+                 request.user.username, region_name, exc)
+        return login(request)
+
+    if user:
+        auth.login(request, user)
+        auth_user.set_session_from_user(request, user)
+        request.session['region_name'] = region_name
+        # auth.login() drops the session if the user ID differs per region.
+        request.session['region_tokens'] = region_tokens
+
+    if is_ajax(request):
+        # horizon.modals.js follows this header only on a 401 response.
+        response = django_http.HttpResponse(status=401)
+        response['X-Horizon-Location'] = settings.LOGIN_REDIRECT_URL
+    else:
+        response = shortcuts.redirect(settings.LOGIN_REDIRECT_URL)
+    if user:
+        utils.set_response_cookie(response, 'login_region', region_id)
     return response
 
 

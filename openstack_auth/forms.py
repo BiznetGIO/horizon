@@ -96,8 +96,8 @@ class Login(django_auth_forms.AuthenticationForm):
             self.fields['region'].initial = self.fields['region'].choices[0][0]
             self.fields['region'].widget = forms.widgets.HiddenInput()
         elif len(self.fields['region'].choices) > 1:
-            self.fields['region'].initial = self.request.COOKIES.get(
-                'login_region')
+            self.fields['region'].initial = self.request.GET.get(
+                'region', self.request.COOKIES.get('login_region'))
 
         # if websso is enabled and keystone version supported
         # prepend the websso_choices select input to the form

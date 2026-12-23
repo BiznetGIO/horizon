@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from unittest import mock
 import uuid
 
@@ -27,6 +28,7 @@ from keystoneclient.v3 import projects
 
 
 from openstack_auth.plugin import password
+from openstack_auth.plugin import token
 from openstack_auth.tests import data_v3
 from openstack_auth import utils
 
@@ -1429,6 +1431,101 @@ class OpenStackAuthTests(test.TestCase):
             IsA(session.Session),
             IsA(v3_auth.Password),
             self.data.unscoped_access_info)
+
+    regions = [('http://a.example/v3', 'region-a'),
+               ('http://b.example/v3', 'region-b')]
+
+    def _region_access_info(self, region):
+        """Same user, but every region has its own token and user ID."""
+        info = copy.deepcopy(self.data.unscoped_access_info)
+        info._auth_token = 'token-%s' % region
+        info._data['token']['user']['id'] = 'user-%s' % region
+        return info
+
+    def _switch_keystone_region(self, region_id, login=False,
+                                region_b_login_error=None):
+        def password_access(plugin, session):
+            if 'b.example' in plugin.auth_url:
+                if region_b_login_error:
+                    raise region_b_login_error
+                return self._region_access_info('b')
+            return self._region_access_info('a')
+
+        def token_access(plugin, session):
+            region = 'b' if 'b.example' in plugin.auth_url else 'a'
+            # Like separate Keystones, only accept tokens of the same region.
+            if plugin.auth_methods[0].token != 'token-%s' % region:
+                raise keystone_exceptions.Unauthorized()
+            return self._region_access_info(region)
+
+        with override_settings(AVAILABLE_REGIONS=self.regions), \
+                mock.patch.object(v3_auth.Password, 'get_access',
+                                  autospec=True,
+                                  side_effect=password_access), \
+                mock.patch.object(v3_auth.Token, 'get_access', autospec=True,
+                                  side_effect=token_access), \
+                mock.patch.object(password.PasswordPlugin, 'list_projects',
+                                  return_value=[self.data.project_one]), \
+                mock.patch.object(token.TokenPlugin, 'list_projects',
+                                  return_value=[self.data.project_one]):
+            if login:
+                form_data = self.get_form_data(self.data.user)
+                form_data['region'] = '0'
+                self.client.post(reverse('login'), form_data)
+                self.assertEqual('region-a',
+                                 self.client.session['region_name'])
+                self.assertNotIn(form_data['password'],
+                                 str(dict(self.client.session)))
+            return self.client.get(
+                reverse('switch_keystone_region', args=[region_id]),
+                {'region': region_id, 'is_modal': ''},
+                HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+
+    def test_switch_keystone_region_and_back(self):
+        response = self._switch_keystone_region('1', login=True)
+        self.assertEqual(401, response.status_code)
+        self.assertEqual(settings.LOGIN_REDIRECT_URL,
+                         response['X-Horizon-Location'])
+        self.assertEqual('region-b', self.client.session['region_name'])
+        self.assertEqual('user-b', self.client.session['user_id'])
+        self.assertEqual('1', response.cookies['login_region'].value)
+
+        response = self._switch_keystone_region('0')
+        self.assertEqual(401, response.status_code)
+        self.assertEqual('region-a', self.client.session['region_name'])
+        self.assertEqual('user-a', self.client.session['user_id'])
+
+    def test_switch_keystone_region_unknown(self):
+        response = self._switch_keystone_region('9', login=True)
+        self.assertEqual(404, response.status_code)
+
+    @override_settings(
+        SESSION_ENGINE='django.contrib.sessions.backends.signed_cookies')
+    def test_region_tokens_not_in_cookie_backed_session(self):
+        self._switch_keystone_region('1', login=True)
+        self.assertNotIn('region_tokens', self.client.session)
+
+    def test_switch_keystone_region_token_rejected(self):
+        # The region being down at login must not prevent the login.
+        response = self._switch_keystone_region(
+            '1', login=True,
+            region_b_login_error=keystone_exceptions.ConnectFailure())
+        self.assertEqual(200, response.status_code)
+        self.assertContains(response, '<option value="1" selected>')
+        self.assertEqual('region-a', self.client.session['region_name'])
+
+        # A wrong password in the modal must not change the current region.
+        form_data = self.get_form_data(self.data.user)
+        form_data['region'] = '1'
+        with override_settings(AVAILABLE_REGIONS=self.regions), \
+                mock.patch.object(
+                    v3_auth.Password, 'get_access',
+                    side_effect=keystone_exceptions.Unauthorized):
+            response = self.client.post(
+                reverse('login'), form_data,
+                HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertContains(response, 'Invalid credentials.')
+        self.assertEqual('region-a', self.client.session['region_name'])
 
 
 class OpenStackAuthTestsPublicURL(OpenStackAuthTests):

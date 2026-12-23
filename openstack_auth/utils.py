@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from concurrent import futures
 import datetime
 import logging
 import re
@@ -20,6 +21,7 @@ from django.conf import settings
 from django.contrib import auth
 from django.contrib.auth import models
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from keystoneauth1 import exceptions as keystone_exceptions
 from keystoneauth1.identity import v3 as v3_auth
 from keystoneauth1 import session
@@ -126,6 +128,36 @@ def get_session(**kwargs):
         verify = False
 
     return session.Session(verify=verify, **kwargs)
+
+
+@sensitive_variables()
+def get_region_tokens(auth_urls, username, password, user_domain_name,
+                      original_ip=None):
+    """Get an unscoped token from each of the given Keystones.
+
+    Regions which are down, slow or do not accept the credentials are left out,
+    they must never prevent the user from logging in.
+
+    :returns: dict of auth_url to token
+    """
+    @sensitive_variables()
+    def get_token(auth_url):
+        plugin = v3_auth.Password(
+            auth_url=fix_auth_url_version_prefix(auth_url)[0],
+            username=username, password=password,
+            user_domain_name=user_domain_name, unscoped=True)
+        try:
+            return plugin.get_access(
+                get_session(original_ip=original_ip, timeout=5)).auth_token
+        except keystone_exceptions.ClientException as exc:
+            LOG.info('Could not get a token for user "%s" from %s: %s',
+                     username, auth_url, exc)
+
+    if not auth_urls:
+        return {}
+    with futures.ThreadPoolExecutor(len(auth_urls)) as pool:
+        tokens = dict(zip(auth_urls, pool.map(get_token, auth_urls)))
+    return {url: token for url, token in tokens.items() if token}
 
 
 def get_keystone_client():
